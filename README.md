@@ -25,8 +25,17 @@ The scripts have been tested for **HPC/SLURM environments**, and can also be run
 survival_project/
 ├── README.md
 ├── pyproject.toml
+├── dockerfile
+├── ML_env.yml
+├── installations_and_runs/
+│   ├── example_run_cli_with_docker.sh
+│   ├── example_run_jupyter_with_docker.sh
+│   ├── get_docker_container.sh
+│   └── install_phipsurv_local.sh
+│ 
+│ 
 ├── scripts/
-│   ├── run_survival.sh
+│   ├── run_phipsurv.sh
 │
 ├── src/
 │   └── survival/
@@ -43,13 +52,13 @@ survival_project/
 │           └── peptides_filter.py
 │
 ├── configs/
-│   ├── survival.yaml
+│   ├── config.yaml
 │
 ├── data/
 │
 │
 ├── notebooks/
-│   └── BC-Engl_survivalAnalysis.ipynb
+│   └── example.ipynb
 │
 ``` 
 
@@ -88,44 +97,44 @@ Formatting / linting (optional):
 - `black`, `isort`, `ruff`
 
 Main dependencies are documented in `pyproject.toml`.  
-Nothing is installed automatically.
+Indications of how to install package or container are found in installation_and_runs folder.
 
 ---
 
-## 🧪 Environment setup (example)
+## 🧪 Environment local setup (example)
 
 ```bash
-conda create -n survival_xgb python=3.10
-conda activate survival_xgb
-conda install -c conda-forge \
-  numpy pandas scipy joblib tqdm pyyaml \
-  scikit-learn xgboost scikit-optimize \
-  scikit-survival lifelines shap \
-  matplotlib seaborn
-conda install -c conda-forge black isort ruff 
+micromamba create \
+  --yes \
+  --name phipsurv \
+  --file ML_env.yml
 
-# or like
-conda env create -f ML_env.yml --prefix /path/to/envs/survival_xgb
-conda activate ML_env
+micromamba activate phipsurv
+
 python -m pip install . --no-deps
 
 ## Running array in SLURM
 
-sbatch --array=1-100 \
-  scripts/run_survival.sh \
-  seeds.txt \ # one random number per line
+sbatch --array=1-10 \
+  scripts/run_phipsurv.sh \
   configs/survival.yaml \
-  results/ \
-  project_results
+  seeds.txt # one random number per line
 
-## Docker installation
-docker build -t survival:mlenv .
-# check if install correctly
-docker run --rm survival:mlenv python -m pip show survival
-# Run main script
-docker run --rm survival:mlenv python -m survival.cli.main_survival_trainTest --help
-# save image for exporting 
-docker save survival:mlenv -o survival_mlenv.tar
+### Docker installation
+docker build -t phipsurv:latest .
 
-## Internally running
-python -m survival.cli.main_survival_trainTest --help
+## check if install correctly
+docker run --rm phipsurv:latest python -m pip show phipsurv
+
+## Run main script
+docker run --rm phipsurv:latest python -m phipsurv.cli.train_test  --help
+#or
+docker run --rm phipsurv:latest phipsurv --help
+
+## save image for exporting 
+docker save phipsurv:latest -o phipsurv.tar
+
+### Internally running
+python -m phipsurv.cli.train_test -h
+#or
+phipsurv -h

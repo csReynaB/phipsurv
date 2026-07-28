@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 *.pyd
 *.so
+*.py[cod]
+*$py.class
 
 # Environments
 .env
@@ -27,3 +29,8 @@ models/
 
 # OS
 .DS_Store
+
+# Packaging output
+build/
+dist/
+*.egg-info/

@@ -1,7 +1,9 @@
+import logging
 import math
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import matplotlib.axes as maxes
 
@@ -22,43 +24,54 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 from scipy.stats import chi2_contingency, fisher_exact, kruskal, mannwhitneyu
 
-plt.rcParams["figure.facecolor"] = "white"
-plt.rcParams["axes.facecolor"] = "white"
-plt.rcParams["axes.edgecolor"] = "black"
-plt.rcParams["axes.linewidth"] = 1.5
-plt.rcParams['font.family'] = "Arial"
-plt.rcParams["text.color"] = "black"
-plt.rcParams["axes.labelcolor"] = "black"
-plt.rcParams["xtick.color"] = "black"
-plt.rcParams["ytick.color"] = "black"
-plt.rcParams["axes.titlecolor"] = "black"
+logger = logging.getLogger(__name__)
+
+plt.rcParams.update(
+    {
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+        "savefig.facecolor": "white",
+        "savefig.edgecolor": "white",
+        "axes.edgecolor": "black",
+        "axes.linewidth": 1.5,
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "DejaVu Sans"],
+        "text.color": "black",
+        "axes.labelcolor": "black",
+        "xtick.color": "black",
+        "ytick.color": "black",
+        "axes.titlecolor": "black",
+        "svg.fonttype": "none",
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+    }
+)
 
 
-def format_pval(p, alpha=0.05):
-    """Format p-value similar to automatic R report."""
-
-    if isinstance(p, str):
-        try:
-            p = float(p)
-        except ValueError:
-            return "NA"
-
-    if p is None or math.isnan(p):
+def format_pval(p: Any, alpha: float = 0.05) -> str:
+    """Format a p-value while handling missing and non-numeric values safely."""
+    try:
+        p_value = float(p)
+    except (TypeError, ValueError):
         return "NA"
+    if not math.isfinite(p_value):
+        return "NA"
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha must be between 0 and 1")
 
     # 1. Non-significant (p > alpha)
-    if p > alpha:
-        raw = f"{p:.2f}".rstrip("0").rstrip(".")
+    if p_value > alpha:
+        raw = f"{p_value:.2f}".rstrip("0").rstrip(".")
         return f"ns [{raw}]"
 
     # 2. Normal fixed-decimal formatting (0.001 ≤ p ≤ alpha)
-    if p >= 0.001:
-        raw = f"{p:.3f}".rstrip("0").rstrip(".")
+    if p_value >= 0.001:
+        raw = f"{p_value:.3f}".rstrip("0").rstrip(".")
         return raw
 
     # 3. Scientific notation (< 0.001)
     # Format like 1e-4 instead of 1.00e-04
-    raw = f"{p:.2e}"
+    raw = f"{p_value:.2e}"
 
     # Clean up trailing zeros in mantissa
     raw = raw.replace(".00e", "e")
@@ -82,7 +95,7 @@ def generate_feature_importance_table(
     features: pd.DataFrame,
     target: pd.Series,
     oligos_metadata: pd.DataFrame,
-    group_tests: Optional[List[str]] = None,
+    group_tests: Optional[Sequence[str]] = None,
     filename_label: Optional[str] = None,
     with_oligos: bool = True,
     with_additional_features: bool = False,
@@ -98,7 +111,6 @@ def generate_feature_importance_table(
         oligos_metadata: Oligos metadata DataFrame indexed by peptide ID
         group_tests: List of two group names for computing prevalence statistics
         filename_label: Name of the ouptut file name
-        suffix_file: Model identifier for output filename
         with_oligos: Include oligos metadata
         with_additional_features: Include additional feature columns
         with_run_plates: Include run plate information
@@ -108,19 +120,64 @@ def generate_feature_importance_table(
         DataFrame with feature importance stats and metadata
     """
 
-    # Join features with target and get feature names
-    features = features.join(target).set_index(target.name, append=True)
-    feature_names = features.columns
+    if not isinstance(features, pd.DataFrame):
+        raise TypeError("features must be a pandas DataFrame")
+    if not isinstance(target, pd.Series):
+        raise TypeError("target must be a pandas Series")
+    if features.columns.has_duplicates:
+        duplicates = features.columns[features.columns.duplicated()].tolist()[:10]
+        raise ValueError(f"features contains duplicate columns: {duplicates}")
+    if target.index.has_duplicates:
+        raise ValueError("target contains duplicate sample IDs")
 
-    # Calculate mean absolute SHAP values
+    common_index = features.index.intersection(target.index, sort=False)
+    if common_index.empty:
+        raise ValueError("features and target have no sample IDs in common")
+    if len(common_index) != len(features.index) or len(common_index) != len(
+        target.index
+    ):
+        logger.warning(
+            "Feature-importance input was aligned to %d shared samples",
+            len(common_index),
+        )
+    features_aligned = features.loc[common_index].copy()
+    target_aligned = target.loc[common_index].copy()
+    feature_names = pd.Index(features_aligned.columns.astype(str))
+    features_aligned.columns = feature_names
+
+    if isinstance(values, pd.DataFrame):
+        shap_values = values.loc[common_index].copy()
+        shap_values.columns = shap_values.columns.astype(str)
+        missing = feature_names.difference(shap_values.columns)
+        if not missing.empty:
+            raise ValueError(
+                "SHAP values are missing feature columns: " f"{missing.tolist()[:10]}"
+            )
+        shap_values = shap_values.loc[:, feature_names]
+        values_array = shap_values.to_numpy(dtype=float)
+    else:
+        values_array = np.asarray(values)
+        if values_array.ndim != 2:
+            raise ValueError("values must be a two-dimensional SHAP array")
+        if values_array.shape != features_aligned.shape:
+            raise ValueError(
+                "values and features must have the same shape; "
+                f"got {values_array.shape} and {features_aligned.shape}"
+            )
+
     importance_df = pd.DataFrame(
-        {"SHAP value": np.abs(values).mean(axis=0)}, index=feature_names
+        {"SHAP value": np.abs(values_array).mean(axis=0)},
+        index=feature_names,
     ).sort_values("SHAP value", ascending=False)
 
     # Add metadata if available
     if with_oligos:
+        if not isinstance(oligos_metadata, pd.DataFrame):
+            raise TypeError("oligos_metadata must be a DataFrame when with_oligos=True")
+        metadata = oligos_metadata.copy()
+        metadata.index = metadata.index.astype(str)
         importance_df = importance_df.merge(
-            oligos_metadata, left_index=True, right_index=True, how="left"
+            metadata, left_index=True, right_index=True, how="left"
         ).rename(
             columns={
                 "species": "Species",
@@ -132,46 +189,52 @@ def generate_feature_importance_table(
 
     # Add group statistics if requested
     if group_tests is not None:
-        # Get relevant feature columns
-        feat_pattern = "|".join(
-            ["agilent", "corona2", "twist", "Sex", "Age", "run_plate"]
+        if len(group_tests) != 2:
+            raise ValueError("group_tests must contain exactly two group labels")
+        group_labels = [str(label) for label in group_tests]
+
+        observed = target_aligned.dropna()
+        if observed.isin(group_tests).all():
+            grouped_target = observed.astype(str)
+        else:
+            numeric_target = pd.to_numeric(observed, errors="coerce")
+            valid_codes = set(range(len(group_labels)))
+            if not (
+                numeric_target.notna().all() and numeric_target.isin(valid_codes).all()
+            ):
+                raise ValueError(
+                    "target must contain configured group labels or positional "
+                    f"codes {sorted(valid_codes)}"
+                )
+            label_map = dict(enumerate(group_labels))
+            grouped_target = numeric_target.astype(int).map(label_map)
+
+        numeric_features = features_aligned.apply(pd.to_numeric, errors="coerce")
+        grouped = numeric_features.loc[grouped_target.index].groupby(
+            grouped_target,
+            sort=False,
         )
-        relevant_cols = feature_names[
-            feature_names.str.contains(feat_pattern, case=False)
+        group_means = grouped.mean().reindex(group_labels)
+
+        binary_columns = [
+            column
+            for column in numeric_features.columns
+            if set(numeric_features[column].dropna().unique()).issubset({0, 1})
         ]
+        group_means.loc[:, binary_columns] *= 100
+        group_stats = group_means.T
 
-        # Calculate group means
-        group_means = features[relevant_cols].groupby(level=1).mean()
-
-        # Convert relevant columns to percentages
-        perc_cols = group_means.columns[
-            group_means.columns.str.contains(
-                "agilent|corona2|twist|sex|run_plate", case=False
-            )
-        ]
-        group_means[perc_cols] *= 100
-
-        # Transpose and rename columns to group names
-        group_stats = group_means.T.rename(columns=dict(enumerate(group_tests)))
-
-        # Add to importance DataFrame
-        importance_df = pd.merge(
-            importance_df, group_stats, left_index=True, right_index=True, how="left"
-        )
-
-        # Calculate log2 ratio between groups
-        importance_df["Ratio"] = (
-            importance_df[group_tests[0]] / importance_df[group_tests[1]]
-        )
+        importance_df = importance_df.join(group_stats, how="left")
+        denominator = importance_df[group_labels[1]].replace(0, np.nan)
+        importance_df["Ratio"] = importance_df[group_labels[0]] / denominator
 
     # Format output
-    importance_df.reset_index(inplace=True)
-    importance_df.rename(columns={"index": "Peptide ID"}, inplace=True)
+    importance_df = importance_df.rename_axis("Peptide ID").reset_index()
 
     # Save to CSV
     filename_parts = [
         "Table_shap",
-        f"{'-'.join(group_tests)}" if group_tests else None,
+        "-".join(str(label) for label in group_tests) if group_tests else None,
         filename_label or "model",
         "with_oligos" if with_oligos else None,
         "with_additional_features" if with_additional_features else None,
@@ -179,14 +242,16 @@ def generate_feature_importance_table(
     ]
     filename = "_".join(filter(None, filename_parts)) + ".csv"
 
-    importance_df.to_csv(Path(figures_dir, filename), index=False)
+    output_dir = Path(figures_dir).expanduser()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    importance_df.to_csv(output_dir / filename, index=False)
 
     return importance_df
 
 
 def _get_top_features(
     feature_shap_values_df: pd.DataFrame,
-    group_tests: List[str] = None,
+    group_tests: Optional[Sequence[str]] = None,
     to_select_features: int = 30,
     max_length_text: int = 75,
 ) -> pd.DataFrame:
@@ -227,46 +292,58 @@ def _get_top_features(
         raise ValueError(
             "group_tests is expected to be provided as a list of two labels for binary classification."
         )
+    if to_select_features < 1:
+        raise ValueError("to_select_features must be at least 1")
+    if max_length_text < 1:
+        raise ValueError("max_length_text must be at least 1")
 
     # Helper function to truncate text
-    def truncate_description(text: Optional[str], max_length: int) -> Optional[str]:
-        if text is None:
-            return None
-        return text if len(text) <= max_length else text[:max_length] + "..."
+    def truncate_description(text: Any, max_length: int) -> str:
+        if pd.isna(text):
+            return ""
+        text_value = str(text)
+        return (
+            text_value
+            if len(text_value) <= max_length
+            else text_value[:max_length] + "..."
+        )
 
-    # Select top features based on a hard-coded column order.
-    # Adjust these indices as necessary for your DataFrame.
-    top_features = feature_shap_values_df[
-        [
-            "Peptide ID",
-            "Description",
-            group_tests[0],
-            group_tests[1],
-            "Ratio",
-            "SHAP value",
-        ]
-    ].iloc[:to_select_features]
+    selected_columns = [
+        "Peptide ID",
+        "Description",
+        group_tests[0],
+        group_tests[1],
+        "Ratio",
+        "SHAP value",
+    ]
+    missing = [
+        column
+        for column in selected_columns
+        if column not in feature_shap_values_df.columns
+    ]
+    if missing:
+        raise ValueError(f"Feature-importance table is missing columns: {missing}")
+    top_features = (
+        feature_shap_values_df.loc[:, selected_columns].head(to_select_features).copy()
+    )
     # Round columns specified by group_tests and the 'Ratio' column.
     round_columns = [group_tests[0], group_tests[1], "Ratio"]
     for col in round_columns:
-        if col in top_features.columns:
-            top_features[col] = top_features[col].round(2)
-        else:
-            raise ValueError(
-                f"Expected column '{col}' not found in the DataFrame. Check group_tests or the column order."
-            )
+        top_features[col] = pd.to_numeric(top_features[col], errors="coerce").round(2)
 
     # Truncate text in the 'Description' column if it exists.
-    if "Description" in top_features.columns:
-        top_features["Description"] = top_features["Description"].apply(
-            lambda x: truncate_description(x, max_length_text)
-        )
-    else:
-        raise ValueError("Expected column 'Description' not found in the DataFrame.")
+    top_features["Description"] = top_features["Description"].map(
+        lambda value: truncate_description(value, max_length_text)
+    )
     return top_features
 
 
-def _colorize(val: float, min_val: float, max_val: float, palette: str = "Reds"):
+def _colorize(
+    val: float,
+    min_val: float,
+    max_val: float,
+    palette: str = "Reds",
+) -> tuple[float, float, float, float]:
     """
     Returns a color (as an RGBA tuple) based on a normalized value using a given palette.
 
@@ -290,26 +367,35 @@ def _colorize(val: float, min_val: float, max_val: float, palette: str = "Reds")
     # if max_val == min_val:
     #   norm_val = 0.5
     # else:
-    val = float(val) if isinstance(val, str) else val
-
-    norm_val = (val - min_val) / (max_val - min_val)
+    try:
+        numeric_value = float(val)
+    except (TypeError, ValueError):
+        numeric_value = min_val
+    if not math.isfinite(numeric_value):
+        numeric_value = min_val
+    norm_val = (
+        0.5
+        if math.isclose(max_val, min_val)
+        else (numeric_value - min_val) / (max_val - min_val)
+    )
+    norm_val = float(np.clip(norm_val, 0.0, 1.0))
 
     if palette == "Reds":
         color = colormaps["RdYlGn"](norm_val)
     else:
         color = colormaps["BuPu"](norm_val)
-    return color
+    return tuple(color)
 
 
 def _render_main_table(
     df: pd.DataFrame,
-    col_widths: List[float],
+    col_widths: Sequence[float],
     row_height: float = 0.625,
     font_size: int = 9,
     header_color: str = "lightgray",
-    row_colors: Optional[List[str]] = None,
+    row_colors: Optional[Sequence[str]] = None,
     edge_color: str = "w",
-    bbox: Optional[List[float]] = None,
+    bbox: Optional[Sequence[float]] = None,
     ax: Optional[plt.Axes] = None,
     **kwargs,
 ) -> plt.Axes:
@@ -348,8 +434,12 @@ def _render_main_table(
         bbox = [0, 0, 1, 1]
     if row_colors is None:
         row_colors = ["#f1f1f2", "w"]
+    if len(col_widths) != len(df.columns):
+        raise ValueError("col_widths must contain one value per DataFrame column")
+    if not row_colors:
+        raise ValueError("row_colors cannot be empty")
     if ax is None:
-        fig, ax = plt.subplots(figsize=(np.sum(col_widths), len(df) * row_height + 1))
+        _, ax = plt.subplots(figsize=(np.sum(col_widths), len(df) * row_height + 1))
         ax.axis("off")
 
     # Predefined scaling values for percentage columns
@@ -369,57 +459,39 @@ def _render_main_table(
         **kwargs,
     )
 
-    # Which column is "Description"?
-    desc_col = df.columns.get_loc("Peptide ID")  # 0-based index
-    # Left-align every cell in that column (header + body)
-    for row in range(len(df) + 1):  # +1 for header row
-        cell = mpl_table[(row, desc_col)]
-        cell.set_text_props(ha="left", va="center")
-        cell._loc = "left"  # ensure the cell itself is left-located
-        cell.PAD = 0.01  # optional: add a tiny left padding
-
-    # Which column is "Description"?
-    desc_col = df.columns.get_loc("Description")  # 0-based index
-    # Left-align every cell in that column (header + body)
-    for row in range(len(df) + 1):  # +1 for header row
-        cell = mpl_table[(row, desc_col)]
-        cell.set_text_props(ha="left", va="center")
-        cell._loc = "left"  # ensure the cell itself is left-located
-        cell.PAD = 0.01  # optional: add a tiny left padding
+    for column_name in ("Peptide ID", "Description"):
+        if column_name not in df.columns:
+            continue
+        column_index = df.columns.get_loc(column_name)
+        for row in range(len(df) + 1):
+            cell = mpl_table[(row, column_index)]
+            cell.set_text_props(ha="left", va="center")
+            cell.PAD = 0.01
 
     mpl_table.auto_set_font_size(False)
     mpl_table.set_fontsize(font_size)
 
-    # Iterate over table cells
-    for (i, j), cell in mpl_table._cells.items():
+    for (i, j), cell in mpl_table.get_celld().items():
         cell.set_edgecolor(edge_color)
-        # Set a slightly smaller font for cell text (adjust as needed)
-        cell.set_text_props(fontsize=8.5)
+        cell.set_text_props(fontsize=8.5, color="black")
 
         if i == 0:
-            # Header formatting
             cell.set_text_props(weight="bold", color="black")
             cell.set_facecolor(header_color)
         else:
-            # For specific columns, apply a gradient color
-            # Note: Adjust the column indices based on your DataFrame layout.
-            if j == 2:  # Assuming column 2 corresponds to 'Disease'
+            if j == 2:
                 cell_val = df.iloc[i - 1, 2]
                 cell.set_facecolor(
                     _colorize(cell_val, min_val, max_val, palette="Reds")
                 )
                 cell.set_text_props(color="black")
-            elif j == 3:  # Assuming column 3 corresponds to 'Ctrl'
+            elif j == 3:
                 cell_val = df.iloc[i - 1, 3]
                 cell.set_facecolor(_colorize(cell_val, min_val, max_val))
                 cell.set_text_props(color="black")
-            # elif j == 4:  # Assuming column 4 corresponds to 'Ratio'
-            # cell_val = df.iloc[i - 1, 4]
-            # cell.set_facecolor(_colorize(cell_val, min_val_ratio, max_val_ratio, palette='Blues'))
-            # cell.set_text_props(color='black')
             else:
-                # Alternate row colors for remaining cells.
                 cell.set_facecolor(row_colors[i % len(row_colors)])
+                cell.set_text_props(color="black")
 
     return ax
 
@@ -450,12 +522,12 @@ def _render_header_main_table(ax: Optional[plt.Axes] = None) -> plt.Axes:
     bbox = [0, 1, 1, 0.12]
 
     # Create header table using matplotlib's table function.
-    header_table = plt.table(
+    header_table = ax.table(
         cellLoc="center", colWidths=col_widths, bbox=bbox, cellColours=[col_colors]
     )
 
     # Customize cells in the header table.
-    for (i, j), cell in header_table._cells.items():
+    for (i, _), cell in header_table.get_celld().items():
         cell.set_edgecolor("w")
         if i == 0:  # Header row
             cell.set_text_props(weight="bold", color="black")
@@ -494,14 +566,14 @@ def _render_header_main_table(ax: Optional[plt.Axes] = None) -> plt.Axes:
 
 def plot_table_top_features(
     feature_shap_values_df: pd.DataFrame,
-    group_tests: List[str] = None,
+    group_tests: Optional[Sequence[str]] = None,
     ax: Optional[plt.Axes] = None,
     to_select_features: int = 10,
-    fig_size=(8.5, 5),
-    figure_dir: str = "./",
+    fig_size: tuple[float, float] = (8.5, 5),
+    figure_dir: Union[str, Path] = "./",
     filename_label: str = "plot",
     save_fig: bool = False,
-) -> Tuple[Figure, Axes]:
+) -> tuple[Figure, Axes]:
     """
     Render a table of top features (with SHAP values) on a matplotlib axis.
 
@@ -529,7 +601,7 @@ def plot_table_top_features(
 
     Returns
     -------
-    ax : matplotlib.axes.Axes
+    Tuple[Figure, Axes]: fig and matplotlib.axes.Axes
         The axis with the rendered table.
 
     Raises
@@ -546,6 +618,8 @@ def plot_table_top_features(
 
     if ax is None:
         fig, ax = plt.subplots(figsize=fig_size)
+    else:
+        fig = ax.figure
 
     # Render the header table.
     _render_header_main_table(ax)
@@ -570,361 +644,54 @@ def plot_table_top_features(
     ax.yaxis.set_visible(False)
     ax.set_frame_on(False)
 
-    plt.tight_layout()
+    fig.tight_layout()
 
-    # Construct filename and save the figure if required.
     if save_fig:
-        save_path = (
-            Path(figure_dir)
-            / f"SHAP_table_top{to_select_features}_{filename_label}_{'-'.join(group_tests)}.pdf"
+        output_dir = Path(figure_dir).expanduser()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        group_label = "-".join(str(label) for label in group_tests)
+        pdf_path = (
+            output_dir
+            / f"SHAP_table_top{to_select_features}_{filename_label}_{group_label}.pdf"
         )
-        plt.savefig(save_path, dpi=600, format="pdf", bbox_inches="tight")
+        fig.savefig(
+            pdf_path,
+            dpi=600,
+            format="pdf",
+            bbox_inches="tight",
+            facecolor="white",
+        )
+
+        svg_path = (
+            output_dir
+            / f"SHAP_table_top{to_select_features}_{filename_label}_{group_label}.svg"
+        )
+        fig.savefig(svg_path, format="svg", bbox_inches="tight", facecolor="white")
 
     return fig, ax
 
 
-#
-#
-# def _get_top_features(feature_shap_values_df: pd.DataFrame,
-#                      group_tests: List[str] = None,
-#                      to_select_features: int = 30,
-#                      max_length_text: int = 85) -> pd.DataFrame:
-#     """
-#     Generate a table of top feature importances from a SHAP values DataFrame.
-#
-#     The function selects the top features based on a hard-coded column order,
-#     rounds specified columns (based on group_tests and 'Ratio (log10)'),
-#     and truncates long text in the 'Description' column.
-#
-#     Parameters
-#     ----------
-#     feature_shap_values_df : pd.DataFrame
-#         DataFrame containing feature importance values and additional metadata.
-#         Important to have Ratio (log 10), Description and Group_test columns. Run generate_feature_importance_df() first.
-#     group_tests : list of str
-#         A list of two group labels for binary classification. These labels are
-#         used as column names for rounding values. Must be provided with exactly two elements.
-#     to_select_features : int, default 30
-#         The number of top features to select.
-#     max_length_text : int, default 90
-#         Maximum allowed length for text in the 'Description' column. Longer texts are truncated.
-#
-#     Returns
-#     -------
-#     pd.DataFrame
-#         A DataFrame containing the top features with rounded group test values,
-#         a computed ratio (in log10), and a truncated description.
-#
-#     Raises
-#     ------
-#     ValueError
-#         If group_tests is not provided or does not have exactly two elements,
-#         or if the required columns are not found in the DataFrame.
-#     """
-#     # Check that group_tests is provided correctly
-#     if group_tests is None or len(group_tests) != 2:
-#         raise ValueError("group_tests is expected to be provided as a list of two labels for binary classification.")
-#
-#     # Helper function to truncate text
-#     def truncate_description(text: Optional[str], max_length: int) -> Optional[str]:
-#         if text is None:
-#             return None
-#         return text if len(text) <= max_length else text[:max_length] + '...'
-#
-#     # Select top features based on a hard-coded column order.
-#     # Adjust these indices as necessary for your DataFrame.
-#     top_features = feature_shap_values_df.iloc[:to_select_features, [0, 2, 7, 8, 9, 1]] #hard coded, assuming we have right columns
-#
-#     # Round columns specified by group_tests and the 'Ratio (log10)' column.
-#     round_columns = [group_tests[0], group_tests[1], 'Ratio (log10)']
-#     for col in round_columns:
-#         if col in top_features.columns:
-#             top_features[col] = top_features[col].round(2)
-#         else:
-#             raise ValueError(
-#                 f"Expected column '{col}' not found in the DataFrame. Check group_tests or the column order.")
-#
-#     # Truncate text in the 'Description' column if it exists.
-#     if 'Description' in top_features.columns:
-#         top_features['Description'] = top_features['Description'].apply(
-#             lambda x: truncate_description(x, max_length_text))
-#     else:
-#         raise ValueError("Expected column 'Description' not found in the DataFrame.")
-#     return top_features
-#
-#
-# def _colorize(val: float, min_val: float, max_val: float, palette: str = 'Reds'):
-#     """
-#     Returns a color (as an RGBA tuple) based on a normalized value using a given palette.
-#
-#     Parameters
-#     ----------
-#     val : float
-#         The value to colorize.
-#     min_val : float
-#         The minimum value for normalization.
-#     max_val : float
-#         The maximum value for normalization.
-#     palette : str, default 'Reds'
-#         The palette name to use. If 'Reds', then 'RdYlGn' colormap is used; otherwise 'BuPu' is used.
-#
-#     Returns
-#     -------
-#     color : tuple or np.ndarray
-#         The RGBA color corresponding to the normalized value.
-#     """
-#     # Avoid division by zero if min_val equals max_val
-#     #if max_val == min_val:
-#      #   norm_val = 0.5
-#     #else:
-#     norm_val = (val - min_val) / (max_val - min_val)
-#
-#     if palette == 'Reds':
-#         color = colormaps['RdYlGn'](norm_val)
-#     else:
-#         color = colormaps['BuPu'](norm_val)
-#     return color
-#
-#
-# def _render_main_table(df: pd.DataFrame,
-#                       col_widths: List[float],
-#                       row_height: float = 0.625,
-#                       font_size: int = 11,
-#                       header_color: str = 'lightgray',
-#                       row_colors: Optional[List[str]] = None,
-#                       edge_color: str = 'w',
-#                       bbox: Optional[List[float]] = None,
-#                       ax: Optional[plt.Axes] = None,
-#                       **kwargs) -> plt.Axes:
-#     """
-#     Render a DataFrame as a matplotlib table with custom cell coloring based on feature values.
-#
-#     Parameters
-#     ----------
-#     df : pd.DataFrame
-#         DataFrame containing the data to display.
-#     col_widths : list of float
-#         List of widths for each column.
-#     row_height : float, default 0.625
-#         Height of each row.
-#     font_size : int, default 11
-#         Base font size for the table.
-#     header_color : str, default 'lightgray'
-#         Background color for the header cells.
-#     row_colors : list of str, optional
-#         List of alternating row colors. Defaults to ['#f1f1f2', 'w'].
-#     edge_color : str, default 'w'
-#         Color of the cell edges.
-#     bbox : list of float, optional
-#         Bounding box for the table in figure coordinates.
-#     ax : matplotlib.axes.Axes, optional
-#         Axes on which to render the table. If None, a new figure and axes are created.
-#     **kwargs : dict
-#         Additional keyword arguments to pass to ax.table.
-#
-#     Returns
-#     -------
-#     ax : matplotlib.axes.Axes
-#         The matplotlib axes containing the rendered table.
-#     """
-#     if bbox is None:
-#         bbox = [0, 0, 1, 1]
-#     if row_colors is None:
-#         row_colors = ['#f1f1f2', 'w']
-#     if ax is None:
-#         fig, ax = plt.subplots(figsize=(np.sum(col_widths), len(df) * row_height + 1))
-#         ax.axis('off')
-#
-#     # Predefined scaling values for percentage columns
-#     min_val = 0
-#     max_val = 100
-#     # For the ratio, using a symmetric scale (can be adjusted as needed)
-#     min_val_ratio = -2
-#     max_val_ratio = 2
-#
-#     # Create the matplotlib table.
-#     mpl_table = ax.table(cellText=df.values, bbox=bbox, colLabels=df.columns, cellLoc='center',
-#                          colWidths=col_widths, **kwargs)
-#
-#     mpl_table.auto_set_font_size(False)
-#     mpl_table.set_fontsize(font_size)
-#
-#     # Iterate over table cells
-#     for (i, j), cell in mpl_table._cells.items():
-#         cell.set_edgecolor(edge_color)
-#         # Set a slightly smaller font for cell text (adjust as needed)
-#         cell.set_text_props(fontsize=7.5)
-#
-#         if i == 0:
-#             # Header formatting
-#             cell.set_text_props(weight='bold', color='black')
-#             cell.set_facecolor(header_color)
-#         else:
-#             # For specific columns, apply a gradient color
-#             # Note: Adjust the column indices based on your DataFrame layout.
-#             if j == 2:  # Assuming column 2 corresponds to 'CFS'
-#                 cell_val = df.iloc[i - 1, 2]
-#                 cell.set_facecolor(_colorize(cell_val, min_val, max_val, palette='Reds'))
-#                 cell.set_text_props(color='black')
-#             elif j == 3:  # Assuming column 3 corresponds to 'Ctrl'
-#                 cell_val = df.iloc[i - 1, 3]
-#                 cell.set_facecolor(_colorize(cell_val, min_val, max_val))
-#                 cell.set_text_props(color='black')
-#             elif j == 4:  # Assuming column 4 corresponds to 'Ratio (log)'
-#                 cell_val = df.iloc[i - 1, 4]
-#                 cell.set_facecolor(_colorize(cell_val, min_val_ratio, max_val_ratio, palette='Blues'))
-#                 cell.set_text_props(color='black')
-#             else:
-#                 # Alternate row colors for remaining cells.
-#                 cell.set_facecolor(row_colors[i % len(row_colors)])
-#
-#     return ax
-#
-#
-# def _render_header_main_table(ax: Optional[plt.Axes] = None) -> plt.Axes:
-#     """
-#     Render the header portion of a table on the given matplotlib axis.
-#
-#     This function draws a header table using fixed column widths and then adds
-#     custom text labels above the header cells.
-#
-#     Parameters
-#     ----------
-#     ax : matplotlib.axes.Axes, optional
-#         The axes on which to render the header. If None, the current axes (plt.gca()) is used.
-#
-#     Returns
-#     -------
-#     ax : matplotlib.axes.Axes
-#         The axis with the rendered header table.
-#     """
-#     if ax is None:
-#         ax = plt.gca()
-#
-#     # Define header colors and column widths.
-#     col_colors = ['lightgray', 'lightgray', 'lightgray']
-#     col_widths = [0.76, 0.292, 0.107]
-#     bbox = [0, 1, 1, 0.12]
-#
-#     # Create header table using matplotlib's table function.
-#     header_table = plt.table(cellLoc='center',
-#                              colWidths=col_widths, bbox=bbox,
-#                              cellColours=[col_colors])
-#
-#     # Customize cells in the header table.
-#     for (i, j), cell in header_table._cells.items():
-#         cell.set_edgecolor('w')
-#         if i == 0:  # Header row
-#             cell.set_text_props(weight='bold', color='black')
-#
-#     # Add additional header text labels above the table.
-#     ax.text(0.34, 1.05, 'Peptide details', ha='center', color='black', weight='bold')
-#     ax.text(0.79, 1.035, 'Antibody responses\nappearing % in ...', ha='center', fontsize=10, color='black', weight='bold')
-#     ax.text(0.955, 1.035, 'Feature\nimportance', ha='center', fontsize=10, color='black', weight='bold')
-#
-#     return ax
-#
-# def plot_table_top_features(feature_shap_values_df: pd.DataFrame,
-#                             group_tests: List[str] = None,
-#                             ax: Optional[plt.Axes] = None,
-#                             to_select_features: int = 10,
-#                             set_type: str = "set_type",
-#                             figure_dir: str = './',
-#                             suffix_file: Optional[str] = None,
-#                             save_fig: bool = False) -> plt.Axes:
-#     """
-#     Render a table of top features (with SHAP values) on a matplotlib axis.
-#
-#     This function selects the top features using get_top_features(), renders a header table,
-#     renders the main table with custom column widths and formatting, hides the axes, and optionally saves the figure.
-#
-#     Parameters
-#     ----------
-#     feature_shap_values_df : pd.DataFrame
-#         DataFrame with feature importance and metadata. Run generate_feature_importance_table() first to get the df.
-#     group_tests : list of str
-#         List of two group labels. Used in get_top_features() to add prevalence and ratio columns.
-#     ax : matplotlib.axes.Axes, optional
-#         The axis on which to render the tables. If None, a new figure and axis are created.
-#     to_select_features : int, default 10
-#         Number of top features to select.
-#     set_type : str, default ""
-#         A string identifier for the dataset type: Train, Test, or Validation. Used in the filename for saving the figure.
-#     figure_dir : str, default './'
-#         Directory to save the figure.
-#     suffix_file : str, optional
-#         Suffix for the filename. If not provided, it is constructed from set_type, estimator_name, and group_tests.
-#     save_fig : bool, default False
-#         If True, the figure is saved to figure_dir.
-#
-#     Returns
-#     -------
-#     ax : matplotlib.axes.Axes
-#         The axis with the rendered table.
-#
-#     Raises
-#     ------
-#     ValueError
-#         If group_tests is provided but does not contain exactly two elements.
-#     """
-#     # Get top features with optional group tests. (Assumes get_top_features is defined elsewhere.)
-#     top_features_df = _get_top_features(feature_shap_values_df,
-#                                        group_tests=group_tests,
-#                                        to_select_features=to_select_features)
-#
-#     if ax is None:
-#         fig, ax = plt.subplots(figsize=(8.5, 5))
-#
-#     # Render the header table.
-#     _render_header_main_table(ax)
-#
-#     # Ensure SHAP values are formatted as strings (rounded) for display.
-#     if 'SHAP value' in top_features_df.columns:
-#         top_features_df['SHAP value'] = top_features_df['SHAP value'].round(2).astype(str)
-#     else:
-#         raise ValueError("Expected column 'SHAP value' not found in the DataFrame.")
-#
-#     # Render the main data table.
-#     # You can adjust col_widths as needed.
-#     _render_main_table(top_features_df,
-#                       col_widths=[0.35, 2.15, 0.32, 0.32, 0.32, 0.35], ax=ax)
-#
-#     # Hide axes.
-#     ax.xaxis.set_visible(False)
-#     ax.yaxis.set_visible(False)
-#     ax.set_frame_on(False)
-#
-#     plt.tight_layout()
-#
-#     # Construct filename and save the figure if required.
-#     if save_fig:
-#         if suffix_file is None:
-#             suffix_file = f"{set_type}_{'-'.join(group_tests)}"
-#         save_path = Path(figure_dir) / f'SHAP_table_top{to_select_features}_{suffix_file}.png'
-#         plt.savefig(save_path, dpi=300, bbox_inches='tight')
-#
-#     return ax
 def plot_shap_values(
     values: np.ndarray,
     features: pd.DataFrame,
     ax: Optional[Axes] = None,
     cmap: Union[str, LinearSegmentedColormap] = "viridis",
     max_display: int = 30,
-    group_tests: Optional[List[str]] = None,
+    group_tests: Optional[Sequence[str]] = None,
     pattern: Optional[str] = None,
     filename_label: str = "plot",
     plot_title: str = "",
     save_fig: bool = False,
     figures_dir: Union[str, Path] = "./",
-    fontsize: Optional[Dict[str, int]] = None,
+    fontsize: Optional[Mapping[str, int]] = None,
     figure_size: Tuple[float, float] = (6, 5),
     x_label: str = "Prediction toward...",
     legend_title: str = "Feature\nvalue",
-    legend_labels: Optional[List[str]] = None,
+    legend_labels: Optional[Sequence[str]] = None,
     add_group_labels: bool = True,
     add_binary_legend: bool = True,
     **shap_kwargs,
-) -> Tuple[Figure, Axes]:
+) -> tuple[Figure, Axes]:
     """
     Create a SHAP summary (beeswarm) plot with top x-axis and group labels.
     """
@@ -932,7 +699,20 @@ def plot_shap_values(
     # -------------------------
     # Defaults
     # -------------------------
-    fs_default: Dict[str, int] = {
+    if not isinstance(features, pd.DataFrame):
+        raise TypeError("features must be a pandas DataFrame")
+    values_array = np.asarray(values)
+    if values_array.ndim != 2:
+        raise ValueError("values must be a two-dimensional SHAP array")
+    if values_array.shape != features.shape:
+        raise ValueError(
+            "values and features must have the same shape; "
+            f"got {values_array.shape} and {features.shape}"
+        )
+    if max_display < 1:
+        raise ValueError("max_display must be at least 1")
+
+    fs_default: dict[str, int] = {
         "title": 12,
         "xlabel": 13,
         "ylabel": 13,
@@ -947,6 +727,8 @@ def plot_shap_values(
 
     if group_tests is None:
         group_tests = ["group1", "group2"]
+    elif len(group_tests) != 2:
+        raise ValueError("group_tests must contain exactly two labels")
 
     # -------------------------
     # Figure / axis handling
@@ -957,12 +739,13 @@ def plot_shap_values(
         fig = ax.figure
         plt.figure(fig.number)
         plt.sca(ax)
+    axes_before = set(fig.axes)
 
     # -------------------------
     # SHAP summary plot
     # -------------------------
     shap.summary_plot(
-        values,
+        values_array,
         features=features,
         plot_type="dot",
         cmap=cmap,
@@ -975,6 +758,11 @@ def plot_shap_values(
     # Re-bind to the axis SHAP actually used
     fig = plt.gcf()
     ax = plt.gca()
+    colorbar_axes = [
+        candidate
+        for candidate in fig.axes
+        if candidate is not ax and candidate not in axes_before
+    ]
     ax.set_xlabel("")
     # =====================================================
     # X-AXIS (TOP) + GROUP LABELS
@@ -1044,10 +832,13 @@ def plot_shap_values(
     # Y tick labels cleanup
     # -------------------------
     if pattern:
-        yticklabels = [re.sub(pattern, lbl.get_text()) for lbl in ax.get_yticklabels()]
+        yticklabels = [
+            re.sub(pattern, "", label.get_text()) for label in ax.get_yticklabels()
+        ]
     else:
-        yticklabels = [lbl.get_text() for lbl in ax.get_yticklabels()]
-    ax.set_yticklabels(yticklabels, fontsize=fontsize["yticks"])
+        yticklabels = [label.get_text() for label in ax.get_yticklabels()]
+    ax.set_yticks(ax.get_yticks(), labels=yticklabels)
+    ax.tick_params(axis="y", labelsize=fontsize["yticks"])
 
     # -------------------------
     # Title
@@ -1069,18 +860,18 @@ def plot_shap_values(
     # Binary legend (right side)
     # -------------------------
     if add_binary_legend:
-
-        # Remove SHAP colorbar axis
-        for a in fig.axes:
-            if a is not ax:
-                a.remove()
-
         if legend_labels is None:
             legend_labels = ["0", "1"]
+        elif len(legend_labels) != 2:
+            raise ValueError("legend_labels must contain exactly two labels")
 
+        for colorbar_ax in colorbar_axes:
+            colorbar_ax.remove()
+
+        colormap = colormaps.get_cmap(cmap)
         handles = [
-            Patch(facecolor=plt.get_cmap(cmap)(0.0), label=legend_labels[0]),
-            Patch(facecolor=plt.get_cmap(cmap)(1.0), label=legend_labels[1]),
+            Patch(facecolor=colormap(0.0), label=legend_labels[0]),
+            Patch(facecolor=colormap(1.0), label=legend_labels[1]),
         ]
         legend = ax.legend(
             handles=handles,
@@ -1097,9 +888,25 @@ def plot_shap_values(
     else:
         if legend_labels is None:
             legend_labels = ["Low", "High"]
-        cbar = fig.axes[-1]
-        cbar.set_yticklabels(
-            legend_labels, color="black", fontsize=fontsize["colorbar"]
+        elif len(legend_labels) != 2:
+            raise ValueError("legend_labels must contain exactly two labels")
+        available_colorbars = colorbar_axes or [
+            candidate for candidate in fig.axes if candidate is not ax
+        ]
+        if not available_colorbars:
+            raise RuntimeError("SHAP did not create a colorbar axis")
+        cbar = available_colorbars[-1]
+        colorbar_ticks = cbar.get_yticks()
+        if len(colorbar_ticks) < 2:
+            colorbar_ticks = np.array([0.0, 1.0])
+        cbar.set_yticks(
+            [colorbar_ticks[0], colorbar_ticks[-1]],
+            labels=legend_labels,
+        )
+        cbar.tick_params(
+            axis="y",
+            colors="black",
+            labelsize=fontsize["colorbar"],
         )
         cbar.set_ylabel(legend_title, fontsize=fontsize["legend"], color="black")
 
@@ -1110,194 +917,20 @@ def plot_shap_values(
         figures_dir = Path(figures_dir)
         figures_dir.mkdir(parents=True, exist_ok=True)
         safe_groups = "-".join(group_tests) if group_tests else "groups"
-        save_path = figures_dir / f"shap_{safe_groups}_{filename_label}.pdf"
-        fig.savefig(save_path, format="pdf", dpi=600, bbox_inches="tight")
+        save_path = figures_dir / f"shap_{safe_groups}_{filename_label}"
+        fig.savefig(f"{save_path}.pdf", format="pdf", dpi=600, bbox_inches="tight")
+        fig.savefig(
+            f"{save_path}.svg", format="svg", bbox_inches="tight", facecolor="white"
+        )
 
     return fig, ax
 
 
-def plot_shap_values_deprecated(
-    values: np.ndarray,
-    features: pd.DataFrame,
-    ax: Optional[maxes.Axes] = None,
-    cmap: str = "viridis",
-    max_display: int = 30,
-    group_tests: Optional[List[str]] = None,
-    pattern: str = None,
-    filename_label: str = "plot",
-    plot_title: str = "",
-    save_fig: bool = False,
-    figures_dir: str = "./",
-    fontsize: dict = None,
-    figure_size: tuple = (6, 5),
-    **shap_kwargs,
-) -> maxes.Axes:
-    """
-    Create a custom SHAP summary plot with configurable font sizes and improved visualizations.
 
-    Parameters
-    ----------
-    values : np.ndarray
-        Array of SHAP values.
-    features : pd.DataFrame
-        DataFrame of features corresponding to the SHAP values.
-    ax : matplotlib.axes.Axes, optional
-        Axis to plot on. If None, a new figure and axis are created.
-    cmap : str or matplotlib.colors.Colormap, default 'viridis'
-        Colormap used in the summary plot.
-    max_display : int, default 30
-        Maximum number of features to display.
-    group_tests : list of str, optional
-        List of two labels to annotate the x-axis.
-    pattern : str, default r'(bloodb|BloodB)'
-        Regular expression pattern to remove from y-axis tick labels.
-    filename_label : str, default 'plot'
-        Suffix to add to the filename when saving the figure.
-    plot_title : str, default ""
-        Title of the plot.
-    save_fig : bool, default False
-        Whether to save the figure.
-    figures_dir : str, default './'
-        Directory to save the figure.
-    fontsize : dict, optional
-        Dictionary with font sizes for different elements:
-        {
-            'title': 13,
-            'xlabel': 13,
-            'ylabel': 13,
-            'xticks': 12,
-            'yticks': 8,
-            'legend': 10,
-            'colorbar': 13
-        }
-    figure_size : tuple, default (6, 5)
-        Figure size in inches (width, height)
-    **shap_kwargs : dict
-        Additional keyword arguments to pass to shap.summary_plot.
-
-    Returns
-    -------
-    ax : matplotlib.axes.Axes
-        The axis with the SHAP plot.
-    """
-    # Default font sizes
-    default_fontsize = {
-        "title": 12,
-        "xlabel": 13,
-        "ylabel": 13,
-        "xticks": 12,
-        "yticks": 12,
-        "legend": 10,
-        "colorbar": 13,
-    }
-
-    if fontsize is None:
-        fontsize = default_fontsize
-    else:
-        # Update defaults with provided values
-        default_fontsize.update(fontsize)
-        fontsize = default_fontsize
-
-    # Default group labels if not provided
-    if group_tests is None:
-        group_tests = ["group1", "group2"]
-
-    # Create an axis if not provided
-    if ax is None:
-        fig, ax = plt.subplots(figsize=figure_size)
-
-    # Create the SHAP summary plot
-    shap.summary_plot(
-        values,
-        features=features,
-        plot_type="dot",
-        cmap=cmap,
-        max_display=max_display,
-        plot_size=[figure_size[0], figure_size[1]],
-        show=False,
-        **shap_kwargs,
-    )
-
-    # Customize colorbar
-    fig = plt.gcf()
-    if fig.axes:
-        cbar = fig.axes[-1]
-        cbar.set_ylabel("Feature value", fontsize=fontsize["colorbar"])
-        cbar.tick_params(labelsize=fontsize["colorbar"])
-
-    # Get and set x-ticks
-    xticks = ax.get_xticks()
-    ax.set_xticks(xticks)
-    ax.set_xlabel("")
-
-    # Add custom x-axis labels
-    ax.text(
-        0.2,
-        -0.06,
-        group_tests[0],
-        ha="center",
-        va="top",
-        fontsize=fontsize["xlabel"],
-        transform=ax.transAxes,
-    )
-    ax.text(
-        0.75,
-        -0.06,
-        group_tests[1],
-        ha="center",
-        va="top",
-        fontsize=fontsize["xlabel"],
-        transform=ax.transAxes,
-    )
-    ax.text(
-        0.5,
-        -0.14,
-        "Prediction toward...",
-        ha="center",
-        va="top",
-        fontsize=fontsize["xlabel"],
-        fontweight="bold",
-        transform=ax.transAxes,
-    )
-
-    # Customize tick labels
-    ax.set_xticklabels(ax.get_xticklabels(), fontsize=fontsize["xticks"])
-
-    # Process y-tick labels only if pattern is provided
-    if pattern:
-        yticklabels = [
-            re.sub(pattern, "", label.get_text()) for label in ax.get_yticklabels()
-        ]
-    else:
-        yticklabels = [label.get_text() for label in ax.get_yticklabels()]
-
-    ax.set_yticklabels(yticklabels, fontsize=fontsize["yticks"])
-
-    # Adjust layout
-    ax.tick_params(axis="y", pad=-10)
-    ax.yaxis.set_label_coords(-0.3, 0.5)
-    ax.set_xlim((values.min(), values.max()))
-
-    # Add title if provided
-    if plot_title:
-        ax.set_title(plot_title, fontsize=fontsize["title"], weight="bold", pad=10)
-
-    # Enhance grid appearance
-    ax.grid(True, axis="y", linestyle="--", color="lightgrey", linewidth=0.8)
-    ax.grid(False, axis="x")
-    ax.patch.set_alpha(0.0)
-
-    # Save the figure if requested
-    if save_fig:
-        save_path = Path(
-            figures_dir, f"shap_{'-'.join(group_tests)}_{filename_label}.pdf"
-        )
-        plt.savefig(save_path, format="pdf", dpi=300, bbox_inches="tight")
-
-    return ax
-
-
-def test_contingency(contingency_table, method="fisher"):
+def test_contingency(
+    contingency_table: Union[pd.DataFrame, Sequence[Sequence[int]]],
+    method: str = "fisher",
+) -> tuple[float, str]:
     """
     Perform Fisher's Exact test or Chi-square test.
 
@@ -1312,10 +945,18 @@ def test_contingency(contingency_table, method="fisher"):
     p_value : float
     """
 
-    contingency_table = np.array(contingency_table)
+    table = np.asarray(contingency_table)
+    if table.ndim != 2 or table.size == 0:
+        raise ValueError("contingency_table must be a non-empty 2D table")
+    if not np.issubdtype(table.dtype, np.number):
+        raise TypeError("contingency_table must contain numeric counts")
+    if np.any(table < 0):
+        raise ValueError("contingency_table cannot contain negative counts")
 
     if method.lower() == "fisher":
-        odds_ratio, p_value = fisher_exact(contingency_table)
+        if table.shape != (2, 2):
+            raise ValueError("Fisher's exact test requires a 2x2 contingency table")
+        odds_ratio, p_value = fisher_exact(table)
         annotation = (
             f"Fisher Exact p = {format_pval(p_value)}\nOdds Ratio = {odds_ratio:.2f}"
         )
@@ -1323,14 +964,13 @@ def test_contingency(contingency_table, method="fisher"):
         return p_value, annotation
 
     elif method.lower() in ["chi", "chisq", "chisquare", "chi-square"]:
-        chi2, p_value, dof, expected = chi2_contingency(contingency_table)
+        _, p_value, _, _ = chi2_contingency(table)
         annotation = f"X² p = {format_pval(p_value)}"
 
         return p_value, annotation
 
     else:
         raise ValueError("method must be 'fisher' or 'chisquare'")
-
 
 def barplot_counts_fisher_test(
     df,
@@ -1467,10 +1107,18 @@ def barplot_counts_fisher_test(
                 dpi=300,
                 bbox_inches="tight",
             )
+            plt.savefig(
+                Path(save_path)  / f"fisherTest_{suffix_file}.svg",
+                format="svg",
+                bbox_inches="tight",
+                facecolor="white",
+            )
+
         else:
             plt.savefig(
                 Path(save_path) / "fisherTest.pdf", dpi=600, bbox_inches="tight"
             )
+
 
     return fig
 
@@ -1592,11 +1240,25 @@ def boxplot_compare_distribution_by_category(
     plt.tight_layout()
 
     # Save the figure if a save path is provided.
+
     if save_path is not None:
         if suffix_file is not None:
-            file_name = f"{test_name}_Test_{suffix_file}.png"
+            plt.savefig(
+                Path(save_path) / f"{test_name}_Test_{suffix_file}.pdf",
+                dpi=300,
+                bbox_inches="tight",
+            )
+            plt.savefig(
+                Path(save_path) / f"{test_name}_Test_{suffix_file}.svg",
+                format="svg",
+                bbox_inches="tight",
+                facecolor="white",
+            )
+
         else:
-            file_name = f"{test_name}_Test.png"
-        plt.savefig(Path(save_path) / file_name, dpi=600, bbox_inches="tight")
+            plt.savefig(
+                Path(save_path) / f"{test_name}_Test.pdf", dpi=600, bbox_inches="tight"
+            )
 
     return fig
+
