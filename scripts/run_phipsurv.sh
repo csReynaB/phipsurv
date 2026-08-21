@@ -14,7 +14,7 @@ set -euo pipefail
 
 # Load the conda module if necessary
 module load Conda
-conda activate /lisc/data/scratch/ccr/conda_envs/ML_env
+conda activate /lisc/data/scratch/ccr/conda_envs/rML_env
 
 # -------------------------
 # Inputs

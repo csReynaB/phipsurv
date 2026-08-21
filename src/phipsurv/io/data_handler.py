@@ -748,11 +748,16 @@ class FeatureManager:
             return peptides
         # Assumes binary hit/exist data. For continuous input, prevalence means non-zero.
         prevalence = (peptides.notna() & peptides.ne(0)).mean(axis=0).mul(100)
+
         keep = prevalence.between(
             self.prevalence_threshold_min,
             self.prevalence_threshold_max,
             inclusive="both",
         )
+        # keep = (prevalence.gt(self.prevalence_threshold_min) &
+        #        prevalence.lt(self.prevalence_threshold_max)
+        #)
+
         return peptides.loc[:, keep]
 
     def get_features_target(self) -> tuple[pd.DataFrame, pd.Series]:

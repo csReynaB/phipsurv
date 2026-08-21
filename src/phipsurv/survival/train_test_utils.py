@@ -72,7 +72,7 @@ class SurvivalRunSettings:
             )
 
         config_path = Path(config.config_file).expanduser().resolve()
-
+        # config_dir = config.config_file.parent
         def resolve_path(value: str | Path) -> Path:
             path = Path(value).expanduser()
             if not path.is_absolute():
@@ -247,6 +247,7 @@ def setup_feature_manager(
 ) -> FeatureManager:
     """Create independent handlers so train/validation metadata caches cannot leak."""
     analysis_config = copy.copy(config)
+    # When filters_metadata is None, retain the top-level config.filters_metadata.
     if filters_metadata is not None:
         analysis_config.filters_metadata = dict(filters_metadata)
 
