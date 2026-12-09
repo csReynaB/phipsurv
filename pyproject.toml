@@ -62,6 +62,7 @@ dependencies = [
 # ---------------------------------------------------------------------
 [project.scripts]
 phipsurv = "phipsurv.cli.train_test:main"
+phipsurv-score = "phipsurv.cli.score:main"
 
 [project.optional-dependencies]
 dev = [
