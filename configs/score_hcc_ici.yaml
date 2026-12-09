@@ -1,0 +1,45 @@
+# Example: clone HCC-MUW next to phipsurv, or edit the input paths.
+data_input: ../../HCC-MUW/survival/Data/exist.csv
+data_input_mode: matrix
+transposed: true  # peptide rows, patient columns
+metadata_input: ../../HCC-MUW/survival/Metadata/HCC_MUW_metadata.xlsx
+# Optional TRUSTED annotation:
+# lib_metadata_input: ../../HCC-MUW/survival/Metadata/combined_libraries_with_lineages_important_info_nonAAseq.pkl
+group_tests: [censored, deceased]
+col_sample_name: SampleName
+col_target: "OS Status"
+
+# Per-sample enrichment lists: data_input_mode: sample-files;
+# data_input: /path/to/manifest.tsv (or directory)
+# sample_file_patterns: ["*_enriched.csv"]
+# sample_file_peptide_column: ID
+# sample_name_regex: '^(?P<sample>.+)_enriched$'
+# sample_file_value_column: null (binary presence/absence)
+# For complete numeric tables set sample_file_value_column: fold_change
+# and survival.score.representation: raw_fold_change (positive raw ratios)
+# or continuous (already log2 fold changes).
+
+survival:
+  score:
+    time_column: "OS months"
+    event_column: "OS Status"  # 1=death, 0=censored
+    train_filters: {treatment: ICI}
+    validation_sets:
+      - name: Graz
+        filters: {treatment: e_ICI}
+    output_dir: ../results/hcc_ici_antigen_score
+    representation: binary
+    clinical:
+      AFP: log1p
+      Child-Pugh stage: identity  # 1=A, 2=B in this study
+    adjustment_categorical: [Centre]  # exploratory OOF score + clinical Cox
+    group_holdout_column: Centre  # train in Vienna, test Hamburg; reverse
+    top_each: 30
+    min_prevalence: 0.05
+    inner_folds: 3
+    outer_folds: 5
+    repeats: 5
+    seed: 420
+    horizon_months: 12
+    stability_frequency: 0.9
+    sign_consistency: 0.9

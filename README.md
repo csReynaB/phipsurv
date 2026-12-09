@@ -1,5 +1,10 @@
 # Survival XGBoost–Cox Pipeline
 
+For a Björk-inspired linear Cox peptide score with matrix, per-patient
+enrichment-list, and continuous fold-change inputs, see the
+[`phipsurv-score` guide](docs/ANTIGEN_SCORE.md) and
+[`HCC ICI example`](configs/score_hcc_ici.yaml).
+
 This repository contains a modular and reproducible pipeline for **survival analysis using gradient-boosted trees (XGBoost) with a Cox proportional hazards objective**.  
 It is designed for **biomedical cohorts**, supports **nested cross-validation**, and integrates **model interpretation (SHAP)** and **survival-specific evaluation metrics**.
 

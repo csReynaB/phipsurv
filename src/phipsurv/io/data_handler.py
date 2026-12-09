@@ -66,6 +66,11 @@ class Config:
         default_factory=lambda: ["agilent_", "corona2_", "twist_"]
     )
     transposed: bool = True
+    data_input_mode: str = "matrix"
+    sample_file_patterns: list[str] = field(default_factory=lambda: ["*.csv"])
+    sample_file_peptide_column: str = "ID"
+    sample_file_value_column: str | None = None
+    sample_name_regex: str | None = None
     fillna_value: float | None = None
     random_state: int = 420
     param_grid: dict[str, Any] = field(default_factory=dict)
@@ -284,8 +289,18 @@ class Config:
         self.param_grid = dict(self.param_grid)
         self.survival = dict(self.survival)
 
+        if self.data_input_mode not in {"matrix", "sample-files"}:
+            raise ValueError("data_input_mode must be 'matrix' or 'sample-files'")
+        if not self.sample_file_patterns or isinstance(self.sample_file_patterns, str):
+            raise ValueError("sample_file_patterns must be a nonempty list")
+        if not self.sample_file_peptide_column:
+            raise ValueError("sample_file_peptide_column must be set")
         for name in ("data_input", "metadata_input"):
             path = getattr(self, name)
+            if name == "data_input" and self.data_input_mode == "sample-files":
+                if not path.is_dir() and path.suffix.lower() not in {".tsv", ".txt"}:
+                    raise ValueError("sample-files data_input must be a directory or TSV manifest")
+                continue
             if path.suffix.lower() not in SUPPORTED_TABLE_EXTENSIONS:
                 raise ValueError(f"Unsupported {name} extension: {path.suffix}")
         if (
@@ -524,9 +539,14 @@ class OligosHandler:
     def get_oligos_df(self, *, refresh: bool = False) -> pd.DataFrame:
         if self._oligos is not None and not refresh:
             return self._oligos.copy()
-        df = _read_table(self.config.data_input, index_col=0)
-        if self.config.transposed:
-            df = df.T
+        if self.config.data_input_mode == "sample-files":
+            from phipsurv.io.peptide_matrix import read_sample_files
+
+            df = read_sample_files(self.config)
+        else:
+            df = _read_table(self.config.data_input, index_col=0)
+            if self.config.transposed:
+                df = df.T
         df.index = df.index.astype(str)
         df.index.name = self.config.col_sample_name
         df.columns = df.columns.astype(str)
